@@ -1,0 +1,10 @@
+--- a/platform/BUILD.gn
++++ b/platform/BUILD.gn
+@@ -84,7 +84,6 @@
+   libs = [ "hwsec-foundation" ]
+   pkg_deps = [
+     "libbrillo-test",
+-    "libcrossystem-test",
+   ]
+   all_dependent_configs = [
+     ":target_defaults",

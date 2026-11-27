@@ -1,0 +1,123 @@
+--- a/platform/BUILD.gn
++++ b/platform/BUILD.gn
+@@ -36,10 +36,8 @@
+     "system_api",
+   ]
+   libs = [
+-    "hwsec-foundation",
+     "keyutils",
+     "rootdev",
+-    "secure_erase_file",
+   ]
+   defines = [
+     "USE_SELINUX=${use.selinux}",
+--- a/platform/keyring/real_keyring.cc
++++ b/platform/keyring/real_keyring.cc
+@@ -6,19 +6,27 @@
+ 
+ #include <base/files/file_path.h>
+ #include <brillo/secure_blob.h>
+-#include <libhwsec-foundation/crypto/secure_blob_util.h>
+ 
+ #include "libstorage/platform/dircrypto_util.h"
+ #include "libstorage/platform/keyring/keyring.h"
+ #include "libstorage/platform/keyring/utils.h"
+ #include "libstorage/storage_container/filesystem_key.h"
+ 
+-using hwsec_foundation::SecureBlobToHex;
+-
+ namespace libstorage {
+ 
+ namespace {
+ 
++std::string SecureBlobToHex(const brillo::SecureBlob& blob) {
++  static constexpr char kHex[] = "0123456789abcdef";
++  std::string out;
++  out.reserve(blob.size() * 2);
++  for (uint8_t b : blob) {
++    out.push_back(kHex[(b >> 4) & 0x0f]);
++    out.push_back(kHex[b & 0x0f]);
++  }
++  return out;
++}
++
+ bool AddEcryptfsKey(const FileSystemKey& key,
+                     const FileSystemKeyReference& key_reference) {
+   // Add the File Encryption key (FEK) from the vault keyset.  This is the key
+--- a/platform/platform.cc
++++ b/platform/platform.cc
+@@ -74,7 +74,6 @@
+ #include <brillo/secure_blob.h>
+ #include <libcrossystem/crossystem.h>
+ #include <rootdev/rootdev.h>
+-#include <secure_erase_file/secure_erase_file.h>
+ 
+ extern "C" {
+ #include <keyutils.h>
+@@ -926,17 +925,60 @@
+ }
+ 
+ bool Platform::DeleteFileSecurely(const FilePath& path) {
+-  bool ok = false;
++  base::ScopedFD fd(HANDLE_EINTR(
++      open(path.value().c_str(), O_WRONLY | O_NOFOLLOW | O_CLOEXEC)));
++  if (!fd.is_valid()) {
++    PLOG(ERROR) << "open() failed for secure delete: " << path.value();
++    return false;
++  }
++
++  struct stat st;
++  if (fstat(fd.get(), &st) != 0) {
++    PLOG(ERROR) << "fstat() failed for secure delete: " << path.value();
++    return false;
++  }
++  if (!S_ISREG(st.st_mode)) {
++    LOG(ERROR) << "Secure delete supports only regular files: " << path.value();
++    return false;
++  }
++
++  constexpr size_t kChunkSize = 64 * 1024;
++  std::vector<uint8_t> zeros(kChunkSize, 0);
++  off_t remaining = st.st_size;
++  if (HANDLE_EINTR(lseek(fd.get(), 0, SEEK_SET)) != 0) {
++    PLOG(ERROR) << "lseek() failed for secure delete: " << path.value();
++    return false;
++  }
++  while (remaining > 0) {
++    const size_t to_write =
++        static_cast<size_t>(std::min<off_t>(remaining, kChunkSize));
++    ssize_t written = HANDLE_EINTR(write(fd.get(), zeros.data(), to_write));
++    if (written < 0) {
++      PLOG(ERROR) << "write() failed for secure delete: " << path.value();
++      return false;
++    }
++    if (written == 0) {
++      LOG(ERROR) << "write() made no progress for secure delete: "
++                 << path.value();
++      return false;
++    }
++    remaining -= written;
++  }
+ 
+-  if (secure_erase_file::IsSupported(path)) {
+-    ok = secure_erase_file::SecureErase(path);
++  if (HANDLE_EINTR(fsync(fd.get())) != 0) {
++    PLOG(ERROR) << "fsync() failed for secure delete: " << path.value();
++    return false;
+   }
++  fd.reset();
+ 
+-  if (!ok) {
+-    ok = secure_erase_file::ZeroFile(path);
++  if (unlink(path.value().c_str()) != 0) {
++    PLOG(ERROR) << "unlink() failed for secure delete: " << path.value();
++    return false;
+   }
+ 
+-  return ok && secure_erase_file::DropCaches();
++  sync();
++  std::ignore = base::WriteFile(FilePath("/proc/sys/vm/drop_caches"), "3");
++  return true;
+ }
+ 
+ bool Platform::EnumerateDirectoryEntries(const FilePath& path,
